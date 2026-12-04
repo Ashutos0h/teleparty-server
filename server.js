@@ -1,6 +1,6 @@
 const express = require('express');
 const http = require('node:http');
-const { createHmac } = require('node:crypto');
+const { createHash, createHmac } = require('node:crypto');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const Redis = require('ioredis');
@@ -87,7 +87,7 @@ cleanup.unref();
 const app = express();
 app.use(cors());
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Teleparty Clone Server', activeRooms: rooms.size, turnConfigured, presenceVersion: 2, playbackProtocol: PLAYBACK_PROTOCOL });
+  res.json({ status: 'ok', service: 'Teleparty Clone Server', activeRooms: rooms.size, turnConfigured, presenceVersion: 3, playbackProtocol: PLAYBACK_PROTOCOL });
 });
 
 const server = http.createServer(app);
@@ -119,9 +119,14 @@ function programmeTime(room, now = Date.now()) {
 }
 
 function programmeState(roomId, room) {
+  const adHolders = [...room.pendingAds];
+  for (const member of room.members.values()) {
+    if (member.adActive) adHolders.push(member.peerId);
+  }
   return {
     roomId, sequence: room.sequence, revision: room.revision,
     time: programmeTime(room), paused: room.programme?.paused ?? true, holding: room.holding,
+    adHolders,
     ownerId: room.members.get(room.owner)?.socketId || null
   };
 }
@@ -132,12 +137,16 @@ function sendProgramme(roomId, room, reliable = true) {
   (reliable ? recipients : recipients.volatile).emit('programme_state', programmeState(roomId, room));
 }
 
-function updateProgrammeRoom(roomId, room) {
+function updateProgrammeRoom(roomId, room, adsChanged = false) {
   const candidates = [...room.members].filter(([, member]) => !member.expiry);
-  const holding = candidates.some(([, member]) => member.adActive);
+  // A lost signaling route does not mean the viewer's ad finished.
+  const holding = room.pendingAds.size > 0 || [...room.members.values()].some(member => member.adActive);
   const eligible = candidates.filter(([, member]) => !member.adActive);
   const owner = eligible.some(([key]) => key === room.owner) ? room.owner : eligible[0]?.[0] ?? null;
-  if (holding === room.holding && owner === room.owner) return;
+  if (holding === room.holding && owner === room.owner) {
+    if (adsChanged) sendProgramme(roomId, room);
+    return;
+  }
   if (holding !== room.holding && room.programme) {
     const now = Date.now();
     room.programme = { time: programmeTime(room, now), paused: room.programme.paused, updatedAt: now };
@@ -171,15 +180,19 @@ const programmeHeartbeat = setInterval(() => {
 }, 1000);
 programmeHeartbeat.unref();
 
-function removeMember(roomId, participantKey, socketId) {
+function removeMember(roomId, participantKey, socketId, signalingExpired = false) {
   const room = rooms.get(roomId);
   const member = room?.members.get(participantKey);
   if (member?.socketId !== socketId) return;
   clearTimeout(member.expiry);
   room.members.delete(participantKey);
-  io.to(partyChannel(roomId)).emit('user_left', { userId: socketId, totalMembers: room.members.size });
-  if (room.members.size === 0) rooms.delete(roomId);
-  else updateProgrammeRoom(roomId, room);
+  const departure = { userId: member.peerId, totalMembers: room.members.size };
+  if (signalingExpired) departure.signalingExpired = true;
+  io.to(partyChannel(roomId)).emit('user_left', departure);
+  if (room.members.size === 0) {
+    clearTimeout(room.pendingAdsTimer);
+    rooms.delete(roomId);
+  } else updateProgrammeRoom(roomId, room, member.adActive);
 }
 
 function leaveRoom(socket, participantKey) {
@@ -217,8 +230,9 @@ io.on('connection', socket => {
   }
   let joinAttempt = 0;
 
-  socket.on('join_room', async (roomId, callback) => {
+  socket.on('join_room', async (request, callback) => {
     const respond = typeof callback === 'function' ? callback : () => {};
+    const roomId = typeof request === 'string' ? request : request?.roomId;
     if (!validRoomId(roomId)) return respond({ error: 'Invalid room id.' });
     const attempt = ++joinAttempt;
     const saved = rooms.has(roomId) ? null : await readPlayback(roomId);
@@ -233,12 +247,28 @@ io.on('connection', socket => {
       return respond({ error: 'Room is full! Maximum 5 members allowed.' });
     }
     if (socket.data.roomId !== roomId) leaveRoom(socket, participantKey);
+    const stablePeer = hasIdentity && socket.handshake.auth.peerProtocol === 1;
+    // Distinct per room and page, reproducible after a restart without exposing the installation token.
+    const peerId = stablePeer ? 'peer-' + createHash('sha256')
+      .update(JSON.stringify([roomId, participantToken, instanceId])).digest('base64url') : socket.id;
     if (!room) {
+      const resume = stablePeer && request?.resumeProgramme;
+      const clock = resume && validProgrammeTime(resume.time) && typeof resume.paused === 'boolean'
+        ? { time: resume.time, paused: resume.paused, updatedAt: Date.now() } : null;
+      const pendingAds = new Set((Array.isArray(resume?.adHolders) ? resume.adHolders : [])
+        .slice(0, MAX_MEMBERS).filter(id => typeof id === 'string' && /^peer-[A-Za-z0-9_-]{43}$/.test(id)));
       room = {
-        members: new Map(), playback: saved, programme: null,
-        owner: null, holding: false, revision: 0, sequence: 0
+        members: new Map(), playback: saved, programme: clock,
+        owner: null, holding: false, revision: 0, sequence: 0, pendingAds, pendingAdsTimer: null
       };
       rooms.set(roomId, room);
+      if (pendingAds.size) {
+        room.pendingAdsTimer = setTimeout(() => {
+          pendingAds.clear();
+          updateProgrammeRoom(roomId, room, true);
+        }, RECOVERY_MS);
+        room.pendingAdsTimer.unref();
+      }
     }
 
     const alreadyJoined = previous?.socketId === socket.id;
@@ -249,15 +279,18 @@ io.on('connection', socket => {
       retiredInstances.add(previous.instanceId);
       if (retiredInstances.size > 32) retiredInstances.delete(retiredInstances.values().next().value);
     }
+    const adActive = request?.adActive ?? (alreadyJoined ? undefined : socket.handshake.auth?.adActive);
+    const pendingAd = room.pendingAds.delete(peerId);
+    if (!room.pendingAds.size) clearTimeout(room.pendingAdsTimer);
     room.members.set(participantKey, {
-      socketId: socket.id, instanceId, retiredInstances, expiry: null,
-      adActive: previous?.adActive ?? false
+      socketId: socket.id, peerId, instanceId, retiredInstances, expiry: null,
+      adActive: typeof adActive === 'boolean' ? adActive : previous?.adActive ?? false
     });
     socket.join(partyChannel(roomId));
     socket.data.roomId = roomId;
-    const existingUsers = memberSocketIds(room).filter(id => id !== socket.id);
+    const existingUsers = [...room.members.values()].map(member => member.peerId).filter(id => id !== peerId);
     const totalMembers = room.members.size;
-    updateProgrammeRoom(roomId, room);
+    updateProgrammeRoom(roomId, room, pendingAd || Boolean(previous?.adActive) !== room.members.get(participantKey).adActive);
     if (replacedId) {
       const replaced = io.sockets.sockets.get(replacedId);
       if (replaced) {
@@ -269,6 +302,7 @@ io.on('connection', socket => {
     }
     respond({
       success: true, roomId, totalMembers, existingUsers, resumed: alreadyJoined,
+      ...(stablePeer ? { selfId: peerId } : {}),
       recoveredState: room.playback,
       playbackProtocol: PLAYBACK_PROTOCOL,
       programme: programmeState(roomId, room),
@@ -277,11 +311,11 @@ io.on('connection', socket => {
     // A room with just its host also needs a packet offset to resume its session.
     socket.emit('room_ready', roomId);
     const recipients = socket.to(partyChannel(roomId));
-    if (replacedId) {
-      recipients.emit('user_left', { userId: replacedId, replacementId: socket.id, totalMembers, reconnecting: true });
+    if (replacedId && previous.peerId !== peerId) {
+      recipients.emit('user_left', { userId: previous.peerId, replacementId: peerId, totalMembers, reconnecting: true });
     }
-    if (!alreadyJoined) {
-      recipients.emit('user_joined', { userId: socket.id, totalMembers, reconnecting: Boolean(replacedId) });
+    if (!alreadyJoined && previous?.peerId !== peerId) {
+      recipients.emit('user_joined', { userId: peerId, totalMembers, reconnecting: Boolean(replacedId) });
     }
     if (replacedId && room.owner === participantKey) sendProgramme(roomId, room);
   });
@@ -309,8 +343,10 @@ io.on('connection', socket => {
   socket.on('webrtc_signal', payload => {
     const room = rooms.get(socket.data.roomId);
     const userId = payload?.targetUserId;
-    if (!memberSocketIds(room).includes(userId) || userId === socket.id || !payload.signal) return;
-    io.to(userId).emit('webrtc_signal', { callerId: socket.id, signal: payload.signal, generation: payload.generation });
+    const sender = room?.members.get(participantKey);
+    const target = room && [...room.members.values()].find(member => member.peerId === userId);
+    if (sender?.socketId !== socket.id || !target || target.expiry || target === sender || !payload?.signal) return;
+    io.to(target.socketId).emit('webrtc_signal', { callerId: sender.peerId, signal: payload.signal, generation: payload.generation });
   });
 
   socket.on('programme_ad', active => {
@@ -320,7 +356,7 @@ io.on('connection', socket => {
     const member = room?.members.get(participantKey);
     if (member?.socketId !== socket.id || member.adActive === active) return;
     member.adActive = active;
-    updateProgrammeRoom(roomId, room);
+    updateProgrammeRoom(roomId, room, true);
   });
 
   socket.on('programme_sample', data => {
@@ -367,7 +403,8 @@ io.on('connection', socket => {
       if (room) sampleProgramme(socket.data.roomId, room, participantKey, data);
       recipients = recipients.volatile;
     }
-    recipients.emit('chat_message', { ...data, userId: socket.id });
+    const sender = rooms.get(socket.data.roomId)?.members.get(participantKey);
+    if (sender?.socketId === socket.id) recipients.emit('chat_message', { ...data, userId: sender.peerId });
   });
 
   socket.on('disconnect', reason => {
@@ -379,7 +416,7 @@ io.on('connection', socket => {
       removeMember(roomId, participantKey, socket.id);
       return;
     }
-    member.expiry = setTimeout(() => removeMember(roomId, participantKey, socket.id), RECOVERY_MS);
+    member.expiry = setTimeout(() => removeMember(roomId, participantKey, socket.id, true), RECOVERY_MS);
     member.expiry.unref();
     updateProgrammeRoom(roomId, rooms.get(roomId));
   });
